@@ -82,41 +82,41 @@ async fn example_server(address: SocketAddr) -> Result<(), anyhow::Error> {
         }])))
         .await?;
 
-    RustyOsiSingleValueAcseAcceptorIsoStack::new(copp_acceptor)
+    // RustyOsiSingleValueAcseAcceptorIsoStack::new(copp_acceptor)
 
-    // Split the connection into read and write halves. This is often done for easy multi-tasking.
-    let (mut copp_reader, mut copp_writer) = copp_connection.split().await?;
+    // // Split the connection into read and write halves. This is often done for easy multi-tasking.
+    // let (mut copp_reader, mut copp_writer) = copp_connection.split().await?;
 
-    // Get data from the client.
-    match copp_reader.recv().await? {
-        rusty_copp::CoppRecvResult::Data(user_data) => assert_eq!(
-            user_data,
-            UserData::FullyEncoded(vec![PresentationDataValueList {
-                transfer_syntax_name: Some(oid!(1.2.3.4)),
-                presentation_context_identifier: vec![0x01],
-                presentation_data_values: PresentationDataValues::SingleAsn1Type(vec![0x06, 0x07]),
-            }])
-        ),
-        _ => assert!(false, "Unexpected value"),
-    };
+    // // Get data from the client.
+    // match copp_reader.recv().await? {
+    //     rusty_copp::CoppRecvResult::Data(user_data) => assert_eq!(
+    //         user_data,
+    //         UserData::FullyEncoded(vec![PresentationDataValueList {
+    //             transfer_syntax_name: Some(oid!(1.2.3.4)),
+    //             presentation_context_identifier: vec![0x01],
+    //             presentation_data_values: PresentationDataValues::SingleAsn1Type(vec![0x06, 0x07]),
+    //         }])
+    //     ),
+    //     _ => assert!(false, "Unexpected value"),
+    // };
 
-    copp_writer
-        .send(&mut VecDeque::from(vec![UserData::FullyEncoded(vec![PresentationDataValueList {
-            transfer_syntax_name: Some(oid!(1.2.3.5)),
-            presentation_context_identifier: vec![0x02],
-            presentation_data_values: PresentationDataValues::SingleAsn1Type(vec![0x07, 0x09]),
-        }])]))
-        .await?;
+    // copp_writer
+    //     .send(&mut VecDeque::from(vec![UserData::FullyEncoded(vec![PresentationDataValueList {
+    //         transfer_syntax_name: Some(oid!(1.2.3.5)),
+    //         presentation_context_identifier: vec![0x02],
+    //         presentation_data_values: PresentationDataValues::SingleAsn1Type(vec![0x07, 0x09]),
+    //     }])]))
+    //     .await?;
 
-    // In this case, the client will call finish, so we will call disconnect as per the standard.
-    match copp_reader.recv().await? {
-        CoppRecvResult::Finish(_) => (),
+    // // In this case, the client will call finish, so we will call disconnect as per the standard.
+    // match copp_reader.recv().await? {
+    //     CoppRecvResult::Finish(_) => (),
 
-        // Normally we would just log and drop the connection instead of fail.
-        x => return Err(anyhow!("Expected finish but got {}", <CoppRecvResult as Into<&'static str>>::into(x))),
-    };
-    // copp_writer.disconnect().await?;
-    copp_writer.user_abort(Some(vec![PresentationContextIdentifier { identifier: vec![1], transfer_syntax_name: oid!(1.2.3.4) }]), None).await?;
+    //     // Normally we would just log and drop the connection instead of fail.
+    //     x => return Err(anyhow!("Expected finish but got {}", <CoppRecvResult as Into<&'static str>>::into(x))),
+    // };
+    // // copp_writer.disconnect().await?;
+    // copp_writer.user_abort(Some(vec![PresentationContextIdentifier { identifier: vec![1], transfer_syntax_name: oid!(1.2.3.4) }]), None).await?;
 
     // The connection will be closed when it is dropped.
 

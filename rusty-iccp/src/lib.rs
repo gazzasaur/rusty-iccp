@@ -206,6 +206,10 @@ pub enum IccpScopedIdentifier {
 pub enum IccpMessage {
     Read(ReadOperation),
 
+    GetVersion(GetVersionOperation),
+    GetBilateralTableId(GetBilateralTableIdOperation),
+    GetSupportedFeatures(GetSupportedFeaturesOperation),
+
     StartTransferSet(StartTransferSetOperation),
     CreateDataSet(CreateDataSetOperation),
     GetDataSetNames(GetDataSetNamesOperation),
@@ -216,8 +220,6 @@ pub enum IccpMessage {
     // Pass through unhandled MMS operations so servers can process messages like identify and conclude
     MmsMessage(MmsServiceMessage),
 }
-
-pub enum ReadSpecification {}
 
 #[derive(Debug)]
 pub struct ReadOperation {
@@ -234,6 +236,48 @@ impl ReadOperation {
     pub async fn success(self, iccp_data: IccpData) {
         let mms_data = convert_iccp_data_to_mms_service_data(iccp_data);
         self.responder.send((self.index, MmsServiceAccessResult::Success(mms_data)));
+    }
+}
+
+#[derive(Debug)]
+pub struct GetVersionOperation {
+    index: usize,
+    responder: UnboundedSender<(usize, MmsServiceAccessResult)>,
+}
+
+impl GetVersionOperation {
+    pub async fn success(self, version: (i16, i16)) {
+        self.responder.send((self.index, MmsServiceAccessResult::Success(MmsServiceData::Structure(vec![MmsServiceData::Integer(version.0.into()), MmsServiceData::Integer(version.1.into())]))));
+    }
+}
+
+#[derive(Debug)]
+pub struct GetBilateralTableIdOperation {
+    index: usize,
+    domain: String,
+    responder: UnboundedSender<(usize, MmsServiceAccessResult)>,
+}
+
+impl GetBilateralTableIdOperation {
+    pub fn domain(&self) -> &String {
+        &self.domain
+    }
+
+    pub async fn success(self, id: String) {
+        // TODO Technically a visible string 32.
+        self.responder.send((self.index, MmsServiceAccessResult::Success(MmsServiceData::VisibleString(id))));
+    }
+}
+
+#[derive(Debug)]
+pub struct GetSupportedFeaturesOperation {
+    index: usize,
+    responder: UnboundedSender<(usize, MmsServiceAccessResult)>,
+}
+
+impl GetSupportedFeaturesOperation {
+    pub async fn success(self, features: SupportedFeatures) {
+        self.responder.send((self.index, MmsServiceAccessResult::Success(MmsServiceData::BitString(vec![features.block1, features.block2, false, false, features.block5, false, false, false, false, false, false]))));
     }
 }
 
@@ -598,6 +642,15 @@ impl IccpAssociation for RustyIccpAssociation {
 
                     for item in items {
                         match &item.variable_specification {
+                            VariableSpecification::Name(MmsObjectName::VmdSpecific(name)) if name.as_str() == "TASE2_Version" => {
+                                read_requests.push(IccpMessage::GetVersion(GetVersionOperation { index: response_index, responder: sender.clone() }))
+                            }
+                            VariableSpecification::Name(MmsObjectName::VmdSpecific(name)) if name.as_str() == "Supported_Features" => {
+                                read_requests.push(IccpMessage::GetSupportedFeatures(GetSupportedFeaturesOperation { index: response_index, responder: sender.clone() }))
+                            }
+                            VariableSpecification::Name(MmsObjectName::DomainSpecific(domain, name)) if name.as_str() == "Bilateral_Table_ID" => {
+                                read_requests.push(IccpMessage::GetBilateralTableId(GetBilateralTableIdOperation { index: response_index, domain: domain.clone(), responder: sender.clone() }))
+                            }
                             VariableSpecification::Name(MmsObjectName::DomainSpecific(domain, name)) if name.as_str() == "Next_DSTransfer_Set" => {
                                 read_requests.push(IccpMessage::GetNextDsTransferSet(GetNextDsTransferSetOperation { index: response_index, domain: domain.clone(), responder: sender.clone() }))
                             }

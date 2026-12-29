@@ -182,6 +182,10 @@ async fn iccp_server_loop(mut iccp_association: RustyIccpAssociation) -> Result<
                 rusty_iccp::IccpMessage::IccpTransferSetReport(_) => todo!(),
 
                 rusty_iccp::IccpMessage::MmsMessage(_) => todo!(),
+
+                rusty_iccp::IccpMessage::GetVersion(_) => todo!(),
+                rusty_iccp::IccpMessage::GetBilateralTableId(_) => todo!(),
+                rusty_iccp::IccpMessage::GetSupportedFeatures(_) => todo!(),
             }
         }
     }
