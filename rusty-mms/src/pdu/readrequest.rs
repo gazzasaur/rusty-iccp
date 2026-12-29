@@ -17,7 +17,7 @@ pub(crate) fn parse_read_request(payload: &Any<'_>) -> Result<MmsConfirmedReques
 
     for item in process_constructed_data(payload.data).map_err(to_mms_error("Failed to parse MMS Request PDU"))? {
         match item.header.raw_tag() {
-            Some([80]) => specification_with_result = Some(process_mms_boolean_content(&item, "Failed to parse Specification With Result parameter on MMS Request PDU")?),
+            Some([128]) => specification_with_result = Some(process_mms_boolean_content(&item, "Failed to parse Specification With Result parameter on MMS Request PDU")?),
             Some([161]) => variable_access_specification = Some(MmsVariableAccessSpecification::parse("Read Request PDU", item.data)?),
             x => warn!("Unsupported tag in MMS Read Request PDU: {:?}", x),
         }
