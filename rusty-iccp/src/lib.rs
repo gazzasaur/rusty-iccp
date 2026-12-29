@@ -26,11 +26,17 @@ pub struct IccpRbeTransferSetValue {
 
 #[derive(Debug)]
 pub struct SupportedFeatures {
-    block1: bool, // Basic Services
-    block2: bool, // Extended Conditions
+    pub block1: bool, // Basic Services
+    pub block2: bool, // Extended Conditions
     // block3, Blocked Transfers
     // block4: bool, Information Messages (not Information Reports)
-    block5: bool, // Select Before Operate (SBO) device control
+    pub block5: bool, // Select Before Operate (SBO) device control
+}
+
+impl Default for SupportedFeatures {
+    fn default() -> Self {
+        Self { block1: true, block2: true, block5: true }
+    }
 }
 
 #[derive(Debug)]
