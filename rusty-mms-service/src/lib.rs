@@ -18,8 +18,11 @@ use std::{
     },
 };
 use tokio::{
-    select, sync::{
-        Mutex, Notify, futures::Notified, mpsc::{self, UnboundedReceiver, UnboundedSender, error::TryRecvError},
+    select,
+    sync::{
+        Mutex, Notify,
+        futures::Notified,
+        mpsc::{self, UnboundedReceiver, UnboundedSender, error::TryRecvError},
     },
 };
 
@@ -166,13 +169,18 @@ pub struct RustyMmsServiceAssociation<R: MmsReader, W: MmsWriter> {
     mail_box: Arc<Mutex<HashMap<Vec<u8>, Option<MmsConfirmedResponse>>>>,
 
     notify: Arc<Notify>,
+
+    read_buffer_sender: UnboundedSender<MmsMessage>,
+    read_buffer_receiver: Arc<Mutex<UnboundedReceiver<MmsMessage>>>,
+
     receiver_message_sender: UnboundedSender<MmsMessage>,
     receiver_message_receiver: Arc<Mutex<UnboundedReceiver<MmsMessage>>>,
 }
 
 impl<R: MmsReader, W: MmsWriter> RustyMmsServiceAssociation<R, W> {
     pub fn new(mms_reader: impl MmsReader, mms_writer: impl MmsWriter) -> RustyMmsServiceAssociation<impl MmsReader, impl MmsWriter> {
-        let (sender, receiver) = mpsc::unbounded_channel();
+        let (receiver_message_sender, receiver_message_receiver) = mpsc::unbounded_channel();
+        let (read_buffer_sender, read_buffer_receiver) = mpsc::unbounded_channel();
 
         RustyMmsServiceAssociation {
             reader: Arc::new(Mutex::new(mms_reader)),
@@ -180,8 +188,10 @@ impl<R: MmsReader, W: MmsWriter> RustyMmsServiceAssociation<R, W> {
             invocation_id: Arc::new(AtomicI32::new(0)),
             mail_box: Arc::new(Mutex::new(HashMap::new())),
             notify: Arc::new(Notify::new()),
-            receiver_message_sender: sender,
-            receiver_message_receiver: Arc::new(Mutex::new(receiver)),
+            read_buffer_sender,
+            read_buffer_receiver: Arc::new(Mutex::new(read_buffer_receiver)),
+            receiver_message_sender,
+            receiver_message_receiver: Arc::new(Mutex::new(receiver_message_receiver)),
         }
     }
 
@@ -206,8 +216,6 @@ impl<R: MmsReader, W: MmsWriter> RustyMmsServiceAssociation<R, W> {
         let _reservation = reservation;
 
         loop {
-            let notify_registration = self.notify.notified();
-
             match self.mail_box.lock().await.entry(invocation_id.clone()) {
                 Occupied(mut x) => match x.get_mut().take() {
                     Some(response) => {
@@ -220,29 +228,52 @@ impl<R: MmsReader, W: MmsWriter> RustyMmsServiceAssociation<R, W> {
                 // TODO IF INVOCATION ID == THIS THEN ERR
                 Vacant(_) => (),
             }
-            self.fetch_message(notify_registration).await?;
+            self.fetch_message().await?;
         }
     }
 
-    async fn fetch_message(&self, notifier: Notified<'_>) -> Result<(), MmsServiceError> {
-        select! {
-            _ = notifier => return Ok(()),
-            mut reader = self.reader.lock() => {
-                match reader.recv().await? {
-                    rusty_mms::MmsRecvResult::Message(MmsMessage::ConfirmedResponse { invocation_id: response_invocation_id, response }) => {
-                        if let Entry::Occupied(mut x) = self.mail_box.lock().await.entry(response_invocation_id.clone()).into() {
-                            x.insert(Some(response));
+    async fn fetch_message(&self) -> Result<(), MmsServiceError> {
+        let notifier = self.notify.notified();
+
+        let mut read_buffer = self.read_buffer_receiver.lock().await;
+        if !read_buffer.is_empty() {
+            let mut mail_box = self.mail_box.lock().await;
+            match read_buffer.try_recv() {
+                Ok(message) => match message {
+                    MmsMessage::ConfirmedResponse { invocation_id, response } => match mail_box.entry(invocation_id) {
+                        Occupied(mut occupied_entry) => {
+                            occupied_entry.insert(Some(response));
+                            self.notify.notify_waiters();
+                            return Ok(())
                         }
-                    }
-                    rusty_mms::MmsRecvResult::Message(x) => {
-                         // Ignore send errors here. Something has gone wrong but should be detected elsewhere.
+                        Vacant(_) => { // Entry has timed out. Ignore it.
+                            self.notify.notify_waiters();
+                            return Ok(())
+                        },
+                    },
+                    x => {
                         let _ = self.receiver_message_sender.send(x);
                     }
-                    rusty_mms::MmsRecvResult::Closed => return Err(MmsServiceError::ProtocolError("Connection Closed".into())),
-                }
-                self.notify.notify_waiters();
-            }
+                },
+                Err(TryRecvError::Empty) => (),
+                Err(TryRecvError::Disconnected) => return Err(MmsServiceError::ProtocolError("Connection closed".into())),
+            };
+        }
+
+        let mut reader_lock = select! {
+            reader = self.reader.lock() => reader
         };
+
+        select! {
+            _ = notifier => return Ok(()),
+            message = reader_lock.recv() => match message? {
+                rusty_mms::MmsRecvResult::Closed => return Err(MmsServiceError::ProtocolError("Connection Closed".into())),
+                rusty_mms::MmsRecvResult::Message(mms_message) => {
+                    let _ = self.read_buffer_sender.send(mms_message);
+                }
+            }
+        }
+
         Ok(())
     }
 }
@@ -262,6 +293,8 @@ impl<R: MmsReader + 'static, W: MmsWriter + 'static> MmsServiceAssociation for R
             invocation_id: self.invocation_id.clone(),
             mail_box: self.mail_box.clone(),
             notify: self.notify.clone(),
+            read_buffer_sender: self.read_buffer_sender.clone(),
+            read_buffer_receiver: self.read_buffer_receiver.clone(),
             receiver_message_sender: self.receiver_message_sender.clone(),
             receiver_message_receiver: self.receiver_message_receiver.clone(),
         })
@@ -404,13 +437,14 @@ impl<R: MmsReader + 'static, W: MmsWriter + 'static> MmsServiceAssociation for R
 
     async fn receive_message(&mut self) -> Result<MmsServiceMessage, MmsServiceError> {
         let mms_message = loop {
-            let notifier = self.notify.notified();
-            match self.receiver_message_receiver.lock().await.try_recv() {
-                Ok(x) => break x,
-                Err(TryRecvError::Empty) => (),
-                Err(TryRecvError::Disconnected) => return Err(MmsServiceError::ProtocolError("Connection closed".into())),
+            let mut receiver_lock = self.receiver_message_receiver.lock().await;
+            select! {
+                x = receiver_lock.recv() => match x {
+                    Some(x) => break x,
+                    None => return Err(MmsServiceError::ProtocolError("Connection closed".into())),
+                },
+                res = self.fetch_message() => res?,
             }
-            self.fetch_message(notifier).await?;
         };
 
         let (invocation_id, request) = match mms_message {
@@ -589,17 +623,7 @@ pub async fn call_mms_service(host: SocketAddr, parameters: MmsServiceConnection
     let mms_connection = mms_initiator.initiate().await?;
     let (reader, writer) = mms_connection.split().await?;
 
-    let (sender, receiver) = mpsc::unbounded_channel();
-
-    Ok(Box::new(RustyMmsServiceAssociation {
-        reader: Arc::new(Mutex::new(reader)),
-        writer: Arc::new(Mutex::new(writer)),
-        invocation_id: Arc::new(AtomicI32::new(0)),
-        mail_box: Arc::new(Mutex::new(HashMap::new())),
-        notify: Arc::new(Notify::new()),
-        receiver_message_sender: sender,
-        receiver_message_receiver: Arc::new(Mutex::new(receiver)),
-    }))
+    Ok(Box::new(RustyMmsServiceAssociation::<RustyMmsReaderIsoStack<TcpTpktReader>, RustyMmsWriterIsoStack<TcpTpktWriter>>::new(reader, writer)))
 }
 
 #[cfg(test)]
@@ -655,6 +679,12 @@ mod tests {
             for _ in 1..10000 {
                 client1.identify().await?;
             }
+            Ok::<(), MmsServiceError>(())
+        });
+        let mut client1b = client.clone();
+        tokio::task::spawn(async move {
+            // Checking extra recv calls
+            let _ = client1b.receive_message();
             Ok::<(), MmsServiceError>(())
         });
         let mut client2 = client.clone();
