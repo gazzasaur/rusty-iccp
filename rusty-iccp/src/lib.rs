@@ -390,13 +390,16 @@ impl GetDataSetNamesOperation {
 async fn perform_bulk_read_responds(message: ReadMmsServiceMessage, numver_of_items: usize, mut receiver: UnboundedReceiver<(usize, MmsServiceAccessResult)>) {
     let mut access_results: Vec<MmsServiceAccessResult> = (0..numver_of_items).map(|_| MmsServiceAccessResult::Failure(MmsAccessError::ObjectNonExistent)).collect();
 
-    match receiver.recv().await {
-        Some((index, result)) => access_results[index] = result,
-        None => match message.respond(access_results).await {
-            Ok(()) => (),
-            Err(e) => error!("Failed to respond to bulk read: {e:?}"),
-        },
-    };
+    loop {
+        match receiver.recv().await {
+            Some((index, result)) => access_results[index] = result,
+            None => break,
+        };
+    }
+    match message.respond(access_results).await {
+        Ok(()) => (),
+        Err(e) => error!("Failed to respond to bulk read: {e:?}"),
+    }
 }
 
 #[derive(Debug)]
