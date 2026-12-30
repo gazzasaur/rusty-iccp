@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use der_parser::Oid;
+use futures::FutureExt;
 use num_bigint::BigInt;
 use rusty_acse::{AcseRequestInformation, AeQualifier, ApTitle, RustyOsiSingleValueAcseInitiatorIsoStack};
 use rusty_copp::{CoppConnectionInformation, RustyCoppInitiatorIsoStack};
@@ -8,7 +9,7 @@ use rusty_cotp::{CotpProtocolInformation, RustyCotpConnection};
 use std::{
     collections::{
         HashMap, VecDeque,
-        hash_map::Entry::{Occupied, Vacant},
+        hash_map::Entry::{self, Occupied, Vacant},
     },
     net::SocketAddr,
     sync::{
@@ -17,10 +18,8 @@ use std::{
     },
 };
 use tokio::{
-    select,
-    sync::{
-        Mutex, Notify,
-        mpsc::{self, UnboundedReceiver, UnboundedSender},
+    select, sync::{
+        Mutex, Notify, futures::Notified, mpsc::{self, UnboundedReceiver, UnboundedSender, error::TryRecvError},
     },
 };
 
@@ -167,8 +166,8 @@ pub struct RustyMmsServiceAssociation<R: MmsReader, W: MmsWriter> {
     mail_box: Arc<Mutex<HashMap<Vec<u8>, Option<MmsConfirmedResponse>>>>,
 
     notify: Arc<Notify>,
-    info_report_sender: UnboundedSender<MmsUnconfirmedService>,
-    info_report_receiver: Arc<Mutex<UnboundedReceiver<MmsUnconfirmedService>>>,
+    receiver_message_sender: UnboundedSender<MmsMessage>,
+    receiver_message_receiver: Arc<Mutex<UnboundedReceiver<MmsMessage>>>,
 }
 
 impl<R: MmsReader, W: MmsWriter> RustyMmsServiceAssociation<R, W> {
@@ -181,8 +180,8 @@ impl<R: MmsReader, W: MmsWriter> RustyMmsServiceAssociation<R, W> {
             invocation_id: Arc::new(AtomicI32::new(0)),
             mail_box: Arc::new(Mutex::new(HashMap::new())),
             notify: Arc::new(Notify::new()),
-            info_report_sender: sender,
-            info_report_receiver: Arc::new(Mutex::new(receiver)),
+            receiver_message_sender: sender,
+            receiver_message_receiver: Arc::new(Mutex::new(receiver)),
         }
     }
 
@@ -205,59 +204,46 @@ impl<R: MmsReader, W: MmsWriter> RustyMmsServiceAssociation<R, W> {
 
     async fn fetch_confirmed_message(&mut self, invocation_id: Vec<u8>, reservation: ResponseReservation) -> Result<MmsConfirmedResponse, MmsServiceError> {
         let _reservation = reservation;
-        let mut notify_registration = self.notify.notified();
 
-        Ok(loop {
-            select! {
-                _ = notify_registration => {
-                    notify_registration = self.notify.notified();
-                    match self.mail_box.lock().await.entry(invocation_id.clone()) {
-                        Occupied(mut x) => match x.get_mut().take() {
-                            Some(response) => {
-                                x.remove();
-                                return Ok(response);
-                            },
-                            None => (),
-                        },
-                        // Entry cancelled
-                        // TODO IF INVOCATION ID == THIS THEN ERR
-                        Vacant(_) => (),
-                    }
-                }
-                mut reader = self.reader.lock() => {
-                    notify_registration = self.notify.notified();
-                    match self.mail_box.lock().await.entry(invocation_id.clone()) {
-                        Occupied(mut x) => match x.get_mut().take() {
-                            Some(response) => {
-                                x.remove();
-                                return Ok(response);
-                            },
-                            None => (),
-                        },
-                        // Entry cancelled
-                        // TODO IF INVOCATION ID == THIS THEN ERR
-                        Vacant(_) => (),
-                    }
+        loop {
+            let notify_registration = self.notify.notified();
 
-                    match reader.recv().await? {
-                        rusty_mms::MmsRecvResult::Message(MmsMessage::ConfirmedResponse { invocation_id: response_invocation_id, response }) => {
-                            if invocation_id == response_invocation_id {
-                                break response;
-                            } else {
-                                self.mail_box.lock().await.insert(response_invocation_id.clone(), Some(response));
-                                self.notify.notify_one();
-                            }
-                        }
-                        rusty_mms::MmsRecvResult::Message(MmsMessage::Unconfirmed { unconfirmed_service }) => {
-                            let _ = self.info_report_sender.send(unconfirmed_service); // Ignore send errors here. Something has gone wrong but should be detected elsewhere.
-                            ()
-                        }
-                        rusty_mms::MmsRecvResult::Message(_) => return Err(MmsServiceError::ProtocolError("Unexpected payload received.".into())), // TODO Message queue.
-                        rusty_mms::MmsRecvResult::Closed => return Err(MmsServiceError::ProtocolError("Connection Closed".into())),
+            match self.mail_box.lock().await.entry(invocation_id.clone()) {
+                Occupied(mut x) => match x.get_mut().take() {
+                    Some(response) => {
+                        x.remove();
+                        return Ok(response);
                     }
+                    None => (),
+                },
+                // Entry cancelled
+                // TODO IF INVOCATION ID == THIS THEN ERR
+                Vacant(_) => (),
+            }
+            self.fetch_message(notify_registration).await?;
+        }
+    }
+
+    async fn fetch_message(&self, notifier: Notified<'_>) -> Result<(), MmsServiceError> {
+        select! {
+            _ = notifier => return Ok(()),
+            mut reader = self.reader.lock() => {
+                match reader.recv().await? {
+                    rusty_mms::MmsRecvResult::Message(MmsMessage::ConfirmedResponse { invocation_id: response_invocation_id, response }) => {
+                        if let Entry::Occupied(mut x) = self.mail_box.lock().await.entry(response_invocation_id.clone()).into() {
+                            x.insert(Some(response));
+                        }
+                    }
+                    rusty_mms::MmsRecvResult::Message(x) => {
+                         // Ignore send errors here. Something has gone wrong but should be detected elsewhere.
+                        let _ = self.receiver_message_sender.send(x);
+                    }
+                    rusty_mms::MmsRecvResult::Closed => return Err(MmsServiceError::ProtocolError("Connection Closed".into())),
                 }
-            };
-        })
+                self.notify.notify_waiters();
+            }
+        };
+        Ok(())
     }
 }
 
@@ -276,8 +262,8 @@ impl<R: MmsReader + 'static, W: MmsWriter + 'static> MmsServiceAssociation for R
             invocation_id: self.invocation_id.clone(),
             mail_box: self.mail_box.clone(),
             notify: self.notify.clone(),
-            info_report_sender: self.info_report_sender.clone(),
-            info_report_receiver: self.info_report_receiver.clone(),
+            receiver_message_sender: self.receiver_message_sender.clone(),
+            receiver_message_receiver: self.receiver_message_receiver.clone(),
         })
     }
 
@@ -417,10 +403,16 @@ impl<R: MmsReader + 'static, W: MmsWriter + 'static> MmsServiceAssociation for R
     }
 
     async fn receive_message(&mut self) -> Result<MmsServiceMessage, MmsServiceError> {
-        let mms_message: MmsMessage = match self.reader.lock().await.recv().await? {
-            rusty_mms::MmsRecvResult::Closed => return Err(MmsServiceError::ProtocolError("Connection closed".into())),
-            rusty_mms::MmsRecvResult::Message(mms_message) => mms_message,
+        let mms_message = loop {
+            let notifier = self.notify.notified();
+            match self.receiver_message_receiver.lock().await.try_recv() {
+                Ok(x) => break x,
+                Err(TryRecvError::Empty) => (),
+                Err(TryRecvError::Disconnected) => return Err(MmsServiceError::ProtocolError("Connection closed".into())),
+            }
+            self.fetch_message(notifier).await?;
         };
+
         let (invocation_id, request) = match mms_message {
             MmsMessage::ConfirmedRequest { invocation_id, request } => (invocation_id, request),
             MmsMessage::Unconfirmed { unconfirmed_service: MmsUnconfirmedService::InformationReport { variable_access_specification, access_results } } => {
@@ -445,7 +437,7 @@ impl<R: MmsReader + 'static, W: MmsWriter + 'static> MmsServiceAssociation for R
             MmsMessage::CompleteConcludeResponse => {
                 return Ok(MmsServiceMessage::CompleteConcludeResponse);
             }
-            _ => todo!(),
+            MmsMessage::ConfirmedResponse { invocation_id: _, response: _ } => return Err(MmsServiceError::ProtocolError("Unexpected response received".into())),
         };
 
         let writer = self.writer.clone();
@@ -605,8 +597,8 @@ pub async fn call_mms_service(host: SocketAddr, parameters: MmsServiceConnection
         invocation_id: Arc::new(AtomicI32::new(0)),
         mail_box: Arc::new(Mutex::new(HashMap::new())),
         notify: Arc::new(Notify::new()),
-        info_report_sender: sender,
-        info_report_receiver: Arc::new(Mutex::new(receiver)),
+        receiver_message_sender: sender,
+        receiver_message_receiver: Arc::new(Mutex::new(receiver)),
     }))
 }
 
